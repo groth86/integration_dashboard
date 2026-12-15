@@ -114,6 +114,21 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
     .from(accountWmsConfig)
     .where(eq(accountWmsConfig.accountId, account.id));
 
+  // These are called from the server, not the browser, so a path alone has
+  // nothing to resolve against — fetch() rejects it outright. Catch it here
+  // rather than at the next scheduled run.
+  for (const [label, value] of [
+    ['Token URL', tokenUrl],
+    ['Imported-with-errors endpoint', errorListUrl],
+  ] as const) {
+    if (value && !/^https?:\/\//i.test(value)) {
+      return NextResponse.json(
+        { error: `${label} must be a full URL including https:// — "${value}" is only a path.` },
+        { status: 400 },
+      );
+    }
+  }
+
   // Only validate hard when switching on — partial settings can be saved as a
   // draft while details are still being chased from CloudX.
   if (enabled) {
