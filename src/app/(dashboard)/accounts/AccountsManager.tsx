@@ -36,9 +36,11 @@ export default function AccountsManager() {
     clientId: string;
     hasClientSecret: boolean;
     scope: string;
-    statusUrlTemplate: string;
-    statusPath: string;
-    errorStatusValue: string;
+    errorListUrl: string;
+    listPath: string;
+    referenceField: string;
+    checkIntervalMinutes: number | null;
+    globalIntervalMinutes: number;
     checkTypes: string;
     lastCheckedAt: string | null;
     lastError: string | null;
@@ -49,6 +51,58 @@ export default function AccountsManager() {
   const [wmsSecret, setWmsSecret] = useState('');
   const [wmsSaving, setWmsSaving] = useState(false);
   const [wmsMsg, setWmsMsg] = useState<{ text: string; ok: boolean }>({ text: '', ok: true });
+  const [wmsSample, setWmsSample] = useState('');
+
+  /**
+   * Call the endpoint and show what comes back, suggesting how to read it.
+   * The response shape isn't documented, so this is how the mapping gets set
+   * up — from here, rather than from API docs that do not exist.
+   */
+  async function probeWms(a: AccountRow) {
+    if (!wms) return;
+    setWmsSaving(true);
+    setWmsSample('');
+    setWmsMsg({ text: 'Calling CloudX…', ok: true });
+    try {
+      // Save first so the probe uses what is on screen.
+      await fetch(`/api/accounts/${a.id}/wms`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...wms, clientSecret: wmsSecret || undefined }),
+      });
+      const res = await fetch(`/api/accounts/${a.id}/wms?probe=1`, { method: 'POST' });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || d.ok === false) {
+        setWmsMsg({ text: d.error || 'Probe failed', ok: false });
+        return;
+      }
+      setWmsSample(d.sample || '');
+      const next = { ...wms };
+      let applied: string[] = [];
+      if (!wms.listPath && d.suggestedListPath !== null && d.suggestedListPath !== undefined) {
+        next.listPath = d.suggestedListPath;
+        applied.push(`array path "${d.suggestedListPath || '(top level)'}"`);
+      }
+      if (!wms.referenceField && d.suggestedReferenceField) {
+        next.referenceField = d.suggestedReferenceField;
+        applied.push(`reference field "${d.suggestedReferenceField}"`);
+      }
+      setWms(next);
+      setWmsSecret('');
+      const fields = d.candidateFields?.length ? ` Fields available: ${d.candidateFields.join(', ')}.` : '';
+      setWmsMsg({
+        text:
+          `Returned ${d.itemCount ?? 0} item(s).` +
+          (applied.length ? ` Suggested ${applied.join(' and ')} — review and save.` : '') +
+          fields,
+        ok: true,
+      });
+    } catch {
+      setWmsMsg({ text: 'Network error', ok: false });
+    } finally {
+      setWmsSaving(false);
+    }
+  }
 
   async function openWms(a: AccountRow) {
     if (wmsId === a.id) {
@@ -419,21 +473,22 @@ export default function AccountsManager() {
                                   onChange={(e) => setWms({ ...wms, scope: e.target.value })} />
                               </div>
                               <div className="filter-group" style={{ gridColumn: '1 / -1' }}>
-                                <div className="filter-label">&gt; STATUS URL — MUST CONTAIN {'{orderReference}'}</div>
-                                <input className="filter-field" value={wms.statusUrlTemplate}
-                                  onChange={(e) => setWms({ ...wms, statusUrlTemplate: e.target.value })}
-                                  placeholder="https://.../orders/{orderReference}/status" />
+                                <div className="filter-label">&gt; IMPORTED-WITH-ERRORS ENDPOINT</div>
+                                <input className="filter-field" value={wms.errorListUrl}
+                                  onChange={(e) => setWms({ ...wms, errorListUrl: e.target.value })}
+                                  placeholder="https://.../api/pick-tickets/imported-with-errors" />
                               </div>
                               <div className="filter-group">
-                                <div className="filter-label">&gt; STATUS FIELD PATH</div>
-                                <input className="filter-field" value={wms.statusPath}
-                                  onChange={(e) => setWms({ ...wms, statusPath: e.target.value })}
-                                  placeholder="data.status" />
+                                <div className="filter-label">&gt; ARRAY PATH (BLANK IF TOP LEVEL)</div>
+                                <input className="filter-field" value={wms.listPath}
+                                  onChange={(e) => setWms({ ...wms, listPath: e.target.value })}
+                                  placeholder="data" />
                               </div>
                               <div className="filter-group">
-                                <div className="filter-label">&gt; ERROR STATUS TEXT</div>
-                                <input className="filter-field" value={wms.errorStatusValue}
-                                  onChange={(e) => setWms({ ...wms, errorStatusValue: e.target.value })} />
+                                <div className="filter-label">&gt; ORDER REFERENCE FIELD</div>
+                                <input className="filter-field" value={wms.referenceField}
+                                  onChange={(e) => setWms({ ...wms, referenceField: e.target.value })}
+                                  placeholder="orderReference" />
                               </div>
                               <div className="filter-group">
                                 <div className="filter-label">&gt; INTEGRATION TYPES (COMMA SEPARATED)</div>
@@ -441,11 +496,36 @@ export default function AccountsManager() {
                                   onChange={(e) => setWms({ ...wms, checkTypes: e.target.value })}
                                   placeholder="Pick Ticket" />
                               </div>
+                              <div className="filter-group">
+                                <div className="filter-label">
+                                  &gt; CHECK EVERY (MIN) — BLANK USES GLOBAL ({wms.globalIntervalMinutes})
+                                </div>
+                                <input className="filter-field" type="number" min={1} max={1440}
+                                  value={wms.checkIntervalMinutes ?? ''}
+                                  onChange={(e) => setWms({ ...wms,
+                                    checkIntervalMinutes: e.target.value === '' ? null : Number(e.target.value) })}
+                                  placeholder={String(wms.globalIntervalMinutes)} />
+                              </div>
                             </div>
+
+                            {wmsSample && (
+                              <div style={{ marginTop: 12 }}>
+                                <div className="filter-label">&gt; SAMPLE RESPONSE</div>
+                                <pre style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all',
+                                  maxHeight: 260, overflow: 'auto', fontSize: 11, margin: '4px 0 8px' }}>
+                                  {wmsSample}
+                                </pre>
+                              </div>
+                            )}
 
                             <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
                               <button className="submit-btn" type="submit" disabled={wmsSaving}>
                                 {wmsSaving ? '[ WORKING... ]' : '[ SAVE SETTINGS ]'}
+                              </button>
+                              <button className="submit-btn" type="button" disabled={wmsSaving}
+                                onClick={() => probeWms(a)}
+                                title="Call the endpoint and show the raw response">
+                                [ FETCH SAMPLE ]
                               </button>
                               <button className="submit-btn" type="button" disabled={wmsSaving || !wms.enabled}
                                 onClick={() => runWmsCheck(a)}
@@ -464,9 +544,9 @@ export default function AccountsManager() {
                               </div>
                             )}
                             <div className="notes">
-                              Only the exact error status above changes anything — a record moves to
-                              &ldquo;Imported with Errors&rdquo;. Every other WMS status leaves it as Success,
-                              and a record that is later fixed in the WMS returns to Success on the next check.
+                              Records returned by this endpoint are marked &ldquo;Imported with Errors&rdquo;.
+                              Anything already flagged that the endpoint no longer returns goes back to
+                              Success — so fixing an order in the WMS clears it here on the next check.
                             </div>
                             <div className="notes">
                               The secret is encrypted before storage and never sent back to this page.

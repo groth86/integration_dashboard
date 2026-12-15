@@ -1,4 +1,6 @@
-import 'server-only';
+// No 'server-only' guard here: this module is shared with the CLI jobs
+// (npm run wms:check), where that import throws because it is resolved
+// outside the Next bundler.
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 
 /**

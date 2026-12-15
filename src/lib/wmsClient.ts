@@ -1,29 +1,29 @@
-import 'server-only';
+// No 'server-only' guard here: this module is shared with the CLI jobs
+// (npm run wms:check), where that import throws because it is resolved
+// outside the Next bundler.
 import { decryptSecret } from '@/lib/secrets';
 import type { AccountWmsConfig } from '@/db/schema';
 
 /**
- * Minimal CloudX (WMS) client.
+ * CloudX (WMS) client.
  *
- * The exact API contract is not settled yet, so everything that varies —
- * token endpoint, status URL, where the status sits in the response, and the
- * text that means "needs attention" — is per-account configuration rather than
- * code. Wiring CloudX up later is filling in those fields, not editing this
- * file.
+ * Asks CloudX once per account which pick tickets are *currently* sitting in
+ * "Imported with Errors", rather than querying each record in turn. That is
+ * both far cheaper (one call instead of hundreds) and the only reliable way to
+ * clear records: anything we have flagged that is absent from the response has,
+ * by definition, been resolved.
+ *
+ * The response shape is not yet known, so the path to the array and the field
+ * holding the order reference are per-account configuration.
  */
-
-export type WmsCheckOutcome =
-  | { ok: true; status: string | null; isError: boolean }
-  | { ok: false; error: string };
 
 type TokenCacheEntry = { token: string; expiresAt: number };
 
-// Tokens are reused across records in a sweep. Process-local by design: a
-// serverless instance holding a short-lived token in memory is fine, and the
-// cache simply misses on a cold start.
+// Process-local: a short-lived token in memory is fine, and the cache simply
+// misses on a cold start.
 const tokenCache = new Map<number, TokenCacheEntry>();
-
-const TOKEN_SAFETY_MS = 30_000; // refresh early rather than race the expiry
+const TOKEN_SAFETY_MS = 30_000;
+const MAX_PAGES = 50; // stop runaway paging on a misbehaving endpoint
 
 export class WmsConfigError extends Error {}
 
@@ -34,7 +34,7 @@ function requireField(value: string | null | undefined, field: string): string {
   return value.trim();
 }
 
-/** Follow a dot-path into a parsed JSON body. */
+/** Follow a dot-path into parsed JSON. An empty path returns the root. */
 export function dig(obj: unknown, path: string): unknown {
   if (!path) return obj;
   return path.split('.').reduce<unknown>(
@@ -44,14 +44,17 @@ export function dig(obj: unknown, path: string): unknown {
   );
 }
 
+export function invalidateToken(accountId: number): void {
+  tokenCache.delete(accountId);
+}
+
 async function getAccessToken(cfg: AccountWmsConfig, signal?: AbortSignal): Promise<string> {
   const cached = tokenCache.get(cfg.accountId);
   if (cached && cached.expiresAt > Date.now() + TOKEN_SAFETY_MS) return cached.token;
 
   const tokenUrl = requireField(cfg.tokenUrl, 'token URL');
   const clientId = requireField(cfg.clientId, 'client ID');
-  const sealed = requireField(cfg.clientSecret, 'client secret');
-  const clientSecret = decryptSecret(sealed);
+  const clientSecret = decryptSecret(requireField(cfg.clientSecret, 'client secret'));
 
   const body = new URLSearchParams({
     grant_type: 'client_credentials',
@@ -66,11 +69,12 @@ async function getAccessToken(cfg: AccountWmsConfig, signal?: AbortSignal): Prom
     body,
     signal,
   });
-
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    // Never echo the response wholesale — it can contain the credentials back.
-    throw new Error(`Token request failed (${res.status} ${res.statusText})${text ? ': ' + text.slice(0, 120) : ''}`);
+    // Truncated deliberately — an auth error body can echo the credentials back.
+    throw new Error(
+      `Token request failed (${res.status} ${res.statusText})${text ? ': ' + text.slice(0, 120) : ''}`,
+    );
   }
 
   const json = (await res.json()) as { access_token?: string; expires_in?: number };
@@ -81,67 +85,203 @@ async function getAccessToken(cfg: AccountWmsConfig, signal?: AbortSignal): Prom
   return json.access_token;
 }
 
-/** Drop a cached token, e.g. after a 401, so the next call re-authenticates. */
-export function invalidateToken(accountId: number): void {
-  tokenCache.delete(accountId);
+/** One authenticated GET, retrying once if a cached token has just expired. */
+async function authedGet(cfg: AccountWmsConfig, url: string, signal: AbortSignal): Promise<Response> {
+  let token = await getAccessToken(cfg, signal);
+  let res = await fetch(url, {
+    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+    signal,
+  });
+  if (res.status === 401) {
+    invalidateToken(cfg.accountId);
+    token = await getAccessToken(cfg, signal);
+    res = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+      signal,
+    });
+  }
+  return res;
 }
 
+/** Pull the array out of a response body using the configured path. */
+function extractArray(payload: unknown, listPath: string | null): unknown[] | null {
+  const target = dig(payload, listPath ?? '');
+  return Array.isArray(target) ? target : null;
+}
+
+/** Read one item's order reference using the configured field name. */
+function referenceOf(item: unknown, field: string): string | null {
+  if (item === null || item === undefined) return null;
+  if (typeof item === 'string' || typeof item === 'number') return String(item);
+  const v = dig(item, field);
+  return v === null || v === undefined ? null : String(v).trim() || null;
+}
+
+export type ErrorListResult =
+  | { ok: true; references: Set<string>; raw: number; pages: number }
+  | { ok: false; error: string };
+
 /**
- * Ask CloudX for one record's status.
+ * Fetch every order reference currently in "Imported with Errors".
  *
- * Returns the raw status text plus whether it matches the account's configured
- * "needs attention" value. Deciding what to do with that belongs to the caller.
+ * Follows `next`-style pagination when the response exposes it, since an
+ * account with a long-standing backlog could otherwise be truncated — and a
+ * truncated list would wrongly clear the records it omitted.
  */
-export async function checkRecordStatus(
+export async function fetchErrorList(
   cfg: AccountWmsConfig,
-  orderReference: string,
   opts: { timeoutMs?: number } = {},
-): Promise<WmsCheckOutcome> {
+): Promise<ErrorListResult> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), opts.timeoutMs ?? 15_000);
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 30_000);
   try {
-    const template = requireField(cfg.statusUrlTemplate, 'status URL');
-    if (!template.includes('{orderReference}')) {
-      throw new WmsConfigError('Status URL must contain {orderReference}');
+    const field = requireField(cfg.referenceField, 'order reference field');
+    let url: string | null = requireField(cfg.errorListUrl, 'error list URL');
+
+    const references = new Set<string>();
+    let raw = 0;
+    let pages = 0;
+
+    while (url && pages < MAX_PAGES) {
+      const res: Response = await authedGet(cfg, url, controller.signal);
+      if (!res.ok) {
+        return { ok: false, error: `Error list request failed (${res.status} ${res.statusText})` };
+      }
+      const payload: unknown = await res.json();
+      const items = extractArray(payload, cfg.listPath);
+      if (!items) {
+        return {
+          ok: false,
+          error: cfg.listPath
+            ? `No array found at "${cfg.listPath}" in the response`
+            : 'Response body is not an array — set the list path',
+        };
+      }
+      pages++;
+      raw += items.length;
+      for (const item of items) {
+        const ref = referenceOf(item, field);
+        if (ref) references.add(ref);
+      }
+
+      // Common pagination shapes; absent means a single page.
+      const next = dig(payload, 'next') ?? dig(payload, 'nextPageUrl') ?? dig(payload, 'links.next');
+      url = typeof next === 'string' && next ? next : null;
     }
-    const url = template.replace('{orderReference}', encodeURIComponent(orderReference));
 
-    const attempt = async (token: string) =>
-      fetch(url, {
-        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
-        signal: controller.signal,
-      });
-
-    let token = await getAccessToken(cfg, controller.signal);
-    let res = await attempt(token);
-
-    // A cached token can expire mid-sweep; retry once with a fresh one.
-    if (res.status === 401) {
-      invalidateToken(cfg.accountId);
-      token = await getAccessToken(cfg, controller.signal);
-      res = await attempt(token);
-    }
-
-    if (res.status === 404) {
-      // Not found in the WMS yet. Not an error state — just nothing to say.
-      return { ok: true, status: null, isError: false };
-    }
-    if (!res.ok) {
-      return { ok: false, error: `Status request failed (${res.status} ${res.statusText})` };
-    }
-
-    const payload: unknown = await res.json();
-    const raw = dig(payload, cfg.statusPath ?? '');
-    const status = raw === null || raw === undefined ? null : String(raw);
-
-    const target = cfg.errorStatusValue.trim().toLowerCase();
-    const isError = !!status && status.trim().toLowerCase() === target;
-
-    return { ok: true, status, isError };
+    return { ok: true, references, raw, pages };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     return { ok: false, error: msg === 'The operation was aborted.' ? 'Request timed out' : msg };
   } finally {
-    clearTimeout(timeout);
+    clearTimeout(timer);
+  }
+}
+
+export type ProbeResult =
+  | {
+      ok: true;
+      sample: string;
+      suggestedListPath: string | null;
+      suggestedReferenceField: string | null;
+      candidateFields: string[];
+      itemCount: number | null;
+    }
+  | { ok: false; error: string };
+
+/** Keys that look like an order reference, best guess first. */
+const REFERENCE_HINTS = [
+  'orderreference',
+  'orderref',
+  'pickticketnumber',
+  'pickticketno',
+  'pickticket',
+  'ordernumber',
+  'orderno',
+  'reference',
+  'externalid',
+  'externalreference',
+  'documentnumber',
+  'id',
+];
+
+/** Find the first array in a body, returning its dot-path. */
+function findArrayPath(value: unknown, path = '', depth = 0): string | null {
+  if (depth > 4) return null;
+  if (Array.isArray(value)) return path;
+  if (value && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const found = findArrayPath(v, path ? `${path}.${k}` : k, depth + 1);
+      if (found !== null) return found;
+    }
+  }
+  return null;
+}
+
+/**
+ * Call the configured endpoint and return the raw body plus a guess at how to
+ * read it. Exists so the mapping can be set up from the dashboard rather than
+ * needing API docs or a separate HTTP client.
+ */
+export async function probeErrorList(
+  cfg: AccountWmsConfig,
+  opts: { timeoutMs?: number; maxChars?: number } = {},
+): Promise<ProbeResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 30_000);
+  try {
+    const url = requireField(cfg.errorListUrl, 'error list URL');
+    const res = await authedGet(cfg, url, controller.signal);
+    const text = await res.text();
+    if (!res.ok) {
+      return { ok: false, error: `Request failed (${res.status} ${res.statusText}): ${text.slice(0, 300)}` };
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      return { ok: false, error: `Response was not JSON: ${text.slice(0, 300)}` };
+    }
+
+    const max = opts.maxChars ?? 4000;
+    const pretty = JSON.stringify(payload, null, 2);
+    const sample = pretty.length > max ? pretty.slice(0, max) + '\n… (truncated)' : pretty;
+
+    const listPath = findArrayPath(payload);
+    const items = listPath === null ? null : (dig(payload, listPath) as unknown[]);
+    const first = items && items.length ? items[0] : null;
+
+    let candidateFields: string[] = [];
+    let suggestedReferenceField: string | null = null;
+    if (first && typeof first === 'object' && !Array.isArray(first)) {
+      candidateFields = Object.keys(first as Record<string, unknown>);
+      const lower = candidateFields.map((k) => [k, k.toLowerCase().replace(/[^a-z]/g, '')] as const);
+      for (const hint of REFERENCE_HINTS) {
+        const hit = lower.find(([, norm]) => norm === hint);
+        if (hit) {
+          suggestedReferenceField = hit[0];
+          break;
+        }
+      }
+      if (!suggestedReferenceField) {
+        const partial = lower.find(([, norm]) => norm.includes('ref') || norm.includes('order'));
+        suggestedReferenceField = partial ? partial[0] : null;
+      }
+    }
+
+    return {
+      ok: true,
+      sample,
+      suggestedListPath: listPath,
+      suggestedReferenceField,
+      candidateFields,
+      itemCount: items ? items.length : null,
+    };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return { ok: false, error: msg === 'The operation was aborted.' ? 'Request timed out' : msg };
+  } finally {
+    clearTimeout(timer);
   }
 }

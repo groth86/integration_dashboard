@@ -5,6 +5,8 @@ import { accounts, accountWmsConfig } from '@/db/schema';
 import { getSession } from '@/lib/auth';
 import { encryptSecret, secretsKeyAvailable } from '@/lib/secrets';
 import { sweepAccount } from '@/lib/wmsSweep';
+import { probeErrorList } from '@/lib/wmsClient';
+import { getCheckIntervalMinutes, INTERVAL_MIN, INTERVAL_MAX } from '@/lib/settings';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -14,37 +16,43 @@ async function requireAdmin() {
   return session && session.role === 'admin' ? session : null;
 }
 
+async function loadAccount(idRaw: string) {
+  const accountId = Number(idRaw);
+  if (!Number.isInteger(accountId)) return null;
+  const [account] = await db.select().from(accounts).where(eq(accounts.id, accountId));
+  return account ?? null;
+}
+
 /**
- * GET — current CloudX settings for an account.
+ * GET — current CloudX settings.
  *
  * The client secret is never returned, only whether one is stored. There is no
- * legitimate reason for the browser to see it, and plenty of ways for it to
- * leak once it is there.
+ * legitimate reason for the browser to hold a customer's WMS credential.
  */
 export async function GET(_req: Request, { params }: { params: Promise<{ id: string }> }) {
   if (!(await requireAdmin())) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
 
-  const accountId = Number((await params).id);
-  if (!Number.isInteger(accountId)) {
-    return NextResponse.json({ error: 'Invalid account id' }, { status: 400 });
-  }
+  const account = await loadAccount((await params).id);
+  if (!account) return NextResponse.json({ error: 'Account not found' }, { status: 404 });
 
   const [cfg] = await db
     .select()
     .from(accountWmsConfig)
-    .where(eq(accountWmsConfig.accountId, accountId));
+    .where(eq(accountWmsConfig.accountId, account.id));
 
   return NextResponse.json({
-    accountId,
+    accountId: account.id,
     enabled: cfg?.enabled ?? false,
     tokenUrl: cfg?.tokenUrl ?? '',
     clientId: cfg?.clientId ?? '',
     hasClientSecret: Boolean(cfg?.clientSecret),
     scope: cfg?.scope ?? '',
-    statusUrlTemplate: cfg?.statusUrlTemplate ?? '',
-    statusPath: cfg?.statusPath ?? '',
-    errorStatusValue: cfg?.errorStatusValue ?? 'Imported with Errors',
+    errorListUrl: cfg?.errorListUrl ?? '',
+    listPath: cfg?.listPath ?? '',
+    referenceField: cfg?.referenceField ?? '',
     checkTypes: cfg?.checkTypes ?? 'Pick Ticket',
+    checkIntervalMinutes: cfg?.checkIntervalMinutes ?? null,
+    globalIntervalMinutes: await getCheckIntervalMinutes(),
     lastCheckedAt: cfg?.lastCheckedAt ?? null,
     lastError: cfg?.lastError ?? null,
     encryptionReady: secretsKeyAvailable(),
@@ -55,11 +63,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
 export async function PUT(req: Request, { params }: { params: Promise<{ id: string }> }) {
   if (!(await requireAdmin())) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
 
-  const accountId = Number((await params).id);
-  if (!Number.isInteger(accountId)) {
-    return NextResponse.json({ error: 'Invalid account id' }, { status: 400 });
-  }
-  const [account] = await db.select().from(accounts).where(eq(accounts.id, accountId));
+  const account = await loadAccount((await params).id);
   if (!account) return NextResponse.json({ error: 'Account not found' }, { status: 404 });
 
   let body: Record<string, unknown>;
@@ -74,34 +78,41 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
   const tokenUrl = str(body.tokenUrl);
   const clientId = str(body.clientId);
   const scope = str(body.scope);
-  const statusUrlTemplate = str(body.statusUrlTemplate);
-  const statusPath = str(body.statusPath);
-  const errorStatusValue = str(body.errorStatusValue) || 'Imported with Errors';
+  const errorListUrl = str(body.errorListUrl);
+  const listPath = str(body.listPath);
+  const referenceField = str(body.referenceField);
   const checkTypes = str(body.checkTypes) || 'Pick Ticket';
   const newSecret = typeof body.clientSecret === 'string' ? body.clientSecret : '';
+
+  let checkIntervalMinutes: number | null = null;
+  if (body.checkIntervalMinutes !== null && body.checkIntervalMinutes !== undefined && body.checkIntervalMinutes !== '') {
+    const n = Number(body.checkIntervalMinutes);
+    if (!Number.isFinite(n) || n < INTERVAL_MIN || n > INTERVAL_MAX) {
+      return NextResponse.json(
+        { error: `Interval override must be between ${INTERVAL_MIN} and ${INTERVAL_MAX} minutes` },
+        { status: 400 },
+      );
+    }
+    checkIntervalMinutes = Math.round(n);
+  }
 
   const [existing] = await db
     .select()
     .from(accountWmsConfig)
-    .where(eq(accountWmsConfig.accountId, accountId));
+    .where(eq(accountWmsConfig.accountId, account.id));
 
-  // Only validate hard when switching it on — half-filled settings can be saved
-  // as a draft while details are still being chased from CloudX.
+  // Only validate hard when switching on — partial settings can be saved as a
+  // draft while details are still being chased from CloudX.
   if (enabled) {
     const missing: string[] = [];
     if (!tokenUrl) missing.push('token URL');
     if (!clientId) missing.push('client ID');
     if (!newSecret && !existing?.clientSecret) missing.push('client secret');
-    if (!statusUrlTemplate) missing.push('status URL');
+    if (!errorListUrl) missing.push('error list URL');
+    if (!referenceField) missing.push('order reference field');
     if (missing.length) {
       return NextResponse.json(
         { error: `Cannot enable checking — missing: ${missing.join(', ')}` },
-        { status: 400 },
-      );
-    }
-    if (!statusUrlTemplate.includes('{orderReference}')) {
-      return NextResponse.json(
-        { error: 'Status URL must include {orderReference}' },
         { status: 400 },
       );
     }
@@ -119,16 +130,17 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
   }
 
   const values = {
-    accountId,
+    accountId: account.id,
     enabled,
     tokenUrl: tokenUrl || null,
     clientId: clientId || null,
     clientSecret: sealed,
     scope: scope || null,
-    statusUrlTemplate: statusUrlTemplate || null,
-    statusPath: statusPath || null,
-    errorStatusValue,
+    errorListUrl: errorListUrl || null,
+    listPath: listPath || null,
+    referenceField: referenceField || null,
     checkTypes,
+    checkIntervalMinutes,
     updatedAt: new Date(),
   };
 
@@ -140,14 +152,27 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
   return NextResponse.json({ ok: true, hasClientSecret: Boolean(sealed) });
 }
 
-/** POST — run a check for this account now (also acts as a connection test). */
-export async function POST(_req: Request, { params }: { params: Promise<{ id: string }> }) {
+/**
+ * POST — ?probe=1 fetches a raw sample and suggests how to read it;
+ * otherwise runs a check for this account immediately, ignoring the interval.
+ */
+export async function POST(req: Request, { params }: { params: Promise<{ id: string }> }) {
   if (!(await requireAdmin())) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
 
-  const accountId = Number((await params).id);
-  const [account] = await db.select().from(accounts).where(eq(accounts.id, accountId));
+  const account = await loadAccount((await params).id);
   if (!account) return NextResponse.json({ error: 'Account not found' }, { status: 404 });
 
-  const result = await sweepAccount({ id: account.id, name: account.name }, { limit: 50 });
+  if (new URL(req.url).searchParams.get('probe') === '1') {
+    const [cfg] = await db
+      .select()
+      .from(accountWmsConfig)
+      .where(eq(accountWmsConfig.accountId, account.id));
+    if (!cfg) {
+      return NextResponse.json({ ok: false, error: 'Save the CloudX settings first' }, { status: 400 });
+    }
+    return NextResponse.json(await probeErrorList(cfg));
+  }
+
+  const result = await sweepAccount({ id: account.id, name: account.name }, { force: true });
   return NextResponse.json(result);
 }

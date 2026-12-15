@@ -137,12 +137,18 @@ export const accountWmsConfig = pgTable('account_wms_config', {
   clientId: text('client_id'),
   clientSecret: text('client_secret'), // AES-256-GCM sealed
   scope: text('scope'),
-  // Where to ask for a record's status. {orderReference} is substituted.
-  statusUrlTemplate: text('status_url_template'),
-  // Dot-path to the status value inside the JSON response, e.g. "data.status".
-  statusPath: text('status_path'),
-  // The exact status text that means "needs attention".
-  errorStatusValue: text('error_status_value').notNull().default('Imported with Errors'),
+  // The "currently in error" list endpoint, e.g.
+  // https://.../api/pick-tickets/imported-with-errors
+  // One call per account returns every pick ticket currently failing CloudX
+  // validation — which is also what makes the clear-when-absent rule reliable.
+  errorListUrl: text('error_list_url'),
+  // Dot-path to the array inside the response ('' when the body *is* the array).
+  listPath: text('list_path'),
+  // Field on each array item holding the order reference we match on.
+  referenceField: text('reference_field'),
+  // How often to call this account's endpoint. Null falls back to the global
+  // setting on the Settings page.
+  checkIntervalMinutes: integer('check_interval_minutes'),
   // Comma-separated integration types to check. Pick Tickets today; ASNs later
   // are a config change rather than a code change.
   checkTypes: text('check_types').notNull().default('Pick Ticket'),
@@ -152,6 +158,16 @@ export const accountWmsConfig = pgTable('account_wms_config', {
 });
 
 export type AccountWmsConfig = typeof accountWmsConfig.$inferSelect;
+
+/**
+ * Small key/value store for app-wide settings an admin can change without a
+ * deploy — starting with how often CloudX is polled.
+ */
+export const appSettings = pgTable('app_settings', {
+  key: text('key').primaryKey(),
+  value: text('value').notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
 
 export type User = typeof users.$inferSelect;
 export type Account = typeof accounts.$inferSelect;

@@ -43,6 +43,20 @@
       "when": 1795776536845,
       "tag": "0005_wms_config",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797368663059,
+      "tag": "0006_wms_list_and_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797368668817,
+      "tag": "0007_drop_per_record_wms_fields",
+      "breakpoints": true
     }
   ]
 }

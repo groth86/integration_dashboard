@@ -9,6 +9,7 @@ const NAV = [
   { href: '/integration-log', label: 'INTEGRATION LOG', adminOnly: false },
   { href: '/accounts', label: 'ACCOUNTS', adminOnly: true },
   { href: '/users', label: 'USERS', adminOnly: true },
+  { href: '/settings', label: 'SETTINGS', adminOnly: true },
 ];
 
 const SYS_LABEL: Record<string, string> = {
@@ -16,6 +17,7 @@ const SYS_LABEL: Record<string, string> = {
   '/integration-log': 'SYS://INTEGRATION-LOG',
   '/accounts': 'SYS://ACCOUNT-MANAGEMENT',
   '/users': 'SYS://USER-MANAGEMENT',
+  '/settings': 'SYS://SETTINGS',
 };
 
 const LINE = '═'.repeat(120);
