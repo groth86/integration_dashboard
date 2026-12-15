@@ -7,6 +7,7 @@ import {
   INTERVAL_MIN,
   INTERVAL_MAX,
 } from '@/lib/settings';
+import { describeDbError, isSchemaDrift } from '@/lib/dbErrors';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -16,7 +17,15 @@ export async function GET() {
   if (!session || session.role !== 'admin') {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
   }
-  return NextResponse.json(await getAllSettings());
+  try {
+    return NextResponse.json(await getAllSettings());
+  } catch (e) {
+    console.error('[settings] load failed:', e);
+    return NextResponse.json(
+      { error: isSchemaDrift(e) ? describeDbError(e) : 'Could not load settings.' },
+      { status: 500 },
+    );
+  }
 }
 
 export async function PUT(req: Request) {

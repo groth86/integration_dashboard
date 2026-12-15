@@ -52,6 +52,7 @@ export default function AccountsManager() {
   const [wmsSaving, setWmsSaving] = useState(false);
   const [wmsMsg, setWmsMsg] = useState<{ text: string; ok: boolean }>({ text: '', ok: true });
   const [wmsSample, setWmsSample] = useState('');
+  const [wmsLoadError, setWmsLoadError] = useState('');
 
   /**
    * Call the endpoint and show what comes back, suggesting how to read it.
@@ -114,9 +115,15 @@ export default function AccountsManager() {
     setWms(null);
     setWmsSecret('');
     setWmsMsg({ text: '', ok: true });
+    setWmsLoadError('');
     const res = await fetch(`/api/accounts/${a.id}/wms`);
-    if (res.ok) setWms(await res.json());
-    else setWmsMsg({ text: 'Could not load CloudX settings', ok: false });
+    if (res.ok) {
+      setWms(await res.json());
+    } else {
+      // Surface this rather than leaving the panel on "Loading…" forever.
+      const d = await res.json().catch(() => ({}));
+      setWmsLoadError(d.error || `Could not load CloudX settings (HTTP ${res.status}).`);
+    }
   }
 
   async function saveWms(a: AccountRow) {
@@ -418,7 +425,9 @@ export default function AccountsManager() {
                   {wmsId === a.id && (
                     <tr>
                       <td colSpan={6} style={{ padding: '12px' }}>
-                        {!wms ? (
+                        {wmsLoadError ? (
+                          <div className="form-msg err">{wmsLoadError}</div>
+                        ) : !wms ? (
                           <div className="notes">Loading CloudX settings…</div>
                         ) : (
                           <form

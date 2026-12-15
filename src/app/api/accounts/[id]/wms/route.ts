@@ -7,6 +7,7 @@ import { encryptSecret, secretsKeyAvailable } from '@/lib/secrets';
 import { sweepAccount } from '@/lib/wmsSweep';
 import { probeErrorList } from '@/lib/wmsClient';
 import { getCheckIntervalMinutes, INTERVAL_MIN, INTERVAL_MAX } from '@/lib/settings';
+import { describeDbError, isSchemaDrift } from '@/lib/dbErrors';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -35,10 +36,22 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
   const account = await loadAccount((await params).id);
   if (!account) return NextResponse.json({ error: 'Account not found' }, { status: 404 });
 
-  const [cfg] = await db
-    .select()
-    .from(accountWmsConfig)
-    .where(eq(accountWmsConfig.accountId, account.id));
+  let cfg;
+  let globalIntervalMinutes: number;
+  try {
+    [cfg] = await db
+      .select()
+      .from(accountWmsConfig)
+      .where(eq(accountWmsConfig.accountId, account.id));
+    globalIntervalMinutes = await getCheckIntervalMinutes();
+  } catch (e) {
+    // Most likely the code is ahead of the database.
+    console.error('[wms] settings load failed:', e);
+    return NextResponse.json(
+      { error: isSchemaDrift(e) ? describeDbError(e) : 'Could not load CloudX settings.' },
+      { status: 500 },
+    );
+  }
 
   return NextResponse.json({
     accountId: account.id,
@@ -52,7 +65,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     referenceField: cfg?.referenceField ?? '',
     checkTypes: cfg?.checkTypes ?? 'Pick Ticket',
     checkIntervalMinutes: cfg?.checkIntervalMinutes ?? null,
-    globalIntervalMinutes: await getCheckIntervalMinutes(),
+    globalIntervalMinutes,
     lastCheckedAt: cfg?.lastCheckedAt ?? null,
     lastError: cfg?.lastError ?? null,
     encryptionReady: secretsKeyAvailable(),
