@@ -152,9 +152,28 @@ export default function AccountsManager() {
   }
 
   async function runWmsCheck(a: AccountRow) {
+    if (!wms) return;
     setWmsSaving(true);
-    setWmsMsg({ text: 'Checking…', ok: true });
+    setWmsMsg({ text: 'Saving…', ok: true });
     try {
+      // Save first so the check uses what is on screen. The button is enabled
+      // by the on-screen checkbox, so without this a ticked-but-unsaved
+      // "enabled" reaches the server as disabled.
+      const saved = await fetch(`/api/accounts/${a.id}/wms`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...wms, clientSecret: wmsSecret || undefined }),
+      });
+      if (!saved.ok) {
+        const s = await saved.json().catch(() => ({}));
+        setWmsMsg({ text: s.error || 'Could not save settings', ok: false });
+        return;
+      }
+      const s = await saved.json().catch(() => ({}));
+      setWmsSecret('');
+      setWms({ ...wms, hasClientSecret: s.hasClientSecret ?? wms.hasClientSecret });
+
+      setWmsMsg({ text: 'Checking…', ok: true });
       const res = await fetch(`/api/accounts/${a.id}/wms`, { method: 'POST' });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -162,9 +181,12 @@ export default function AccountsManager() {
       } else if (d.message) {
         setWmsMsg({ text: d.message, ok: false });
       } else {
+        // Field names match SweepResult in src/lib/wmsSweep.ts.
         setWmsMsg({
-          text: `Checked ${d.checked}: ${d.flagged} flagged, ${d.cleared} cleared, ${d.unchanged} unchanged, ${d.errors} error(s).`,
-          ok: d.errors === 0,
+          text:
+            `CloudX listed ${d.listed}: ${d.flagged} flagged, ${d.cleared} cleared, ` +
+            `${d.unmatched} not found in the dashboard.`,
+          ok: true,
         });
         await load();
       }
