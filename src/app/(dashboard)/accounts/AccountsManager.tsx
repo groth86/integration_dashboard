@@ -184,7 +184,8 @@ export default function AccountsManager() {
         // Field names match SweepResult in src/lib/wmsSweep.ts.
         setWmsMsg({
           text:
-            `CloudX listed ${d.listed}: ${d.flagged} flagged, ${d.cleared} cleared, ` +
+            `CloudX listed ${d.listed}: ${d.flagged} newly Imported with Errors, ` +
+            `${d.pending} newly Pending Import, ${d.cleared} cleared, ` +
             `${d.unmatched} not found in the dashboard.`,
           ok: true,
         });
@@ -575,7 +576,9 @@ export default function AccountsManager() {
                               </div>
                             )}
                             <div className="notes">
-                              Records returned by this endpoint are marked &ldquo;Imported with Errors&rdquo;.
+                              Records returned by this endpoint are marked &ldquo;Imported with Errors&rdquo;,
+                              and tickets CloudX has left in &ldquo;Pending Import&rdquo; for over an hour are
+                              marked &ldquo;Pending Import&rdquo;.
                               Anything already flagged that the endpoint no longer returns goes back to
                               Success — so fixing an order in the WMS clears it here on the next check.
                             </div>

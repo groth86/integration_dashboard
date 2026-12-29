@@ -49,13 +49,16 @@ function fmt(d: string | null): string {
 }
 
 export const IMPORTED_WITH_ERRORS = 'Imported with Errors';
+/** Accepted by the CloudX API but not imported within the pending threshold
+ *  (default 1 hour). Same string as PENDING_IMPORT in src/lib/wmsSweep.ts. */
+export const PENDING_IMPORT = 'Pending Import';
 
 /** Imported with Errors is its own state: the API call succeeded, but the WMS
  *  rejected the data afterwards. Amber rather than red — it needs attention,
  *  but it is not the same as never arriving. */
 function statusClass(status: string): string {
   if (status === 'Success') return 'status-success';
-  if (status === IMPORTED_WITH_ERRORS) return 'status-warn';
+  if (status === IMPORTED_WITH_ERRORS || status === PENDING_IMPORT) return 'status-warn';
   return 'status-failed';
 }
 
@@ -151,7 +154,8 @@ export default function LogView({
   const successCount = countFor('success');
   const failedCount = countFor('failed');
   const withErrorsCount = countFor(IMPORTED_WITH_ERRORS.toLowerCase());
-  const otherCount = Math.max(0, total - successCount - failedCount - withErrorsCount);
+  const pendingCount = countFor(PENDING_IMPORT.toLowerCase());
+  const otherCount = Math.max(0, total - successCount - failedCount - withErrorsCount - pendingCount);
   const pct = (n: number) => (total ? Math.round((n / total) * 100) : 0);
   const successPct = pct(successCount);
   const failedPct = pct(failedCount);
@@ -404,6 +408,7 @@ export default function LogView({
             <option value="ALL">ALL</option>
             <option value="Success">Success</option>
             <option value={IMPORTED_WITH_ERRORS}>Imported with Errors</option>
+            <option value={PENDING_IMPORT}>Pending Import</option>
             <option value="Failed">Failed</option>
           </select>
         </div>
@@ -476,6 +481,13 @@ export default function LogView({
               <div className="tile-label">&gt; WITH ERRORS</div>
               <div className="tile-value warn">{withErrorsCount.toLocaleString()}</div>
               <div className="tile-sub">stuck in the WMS</div>
+            </div>
+          )}
+          {pendingCount > 0 && (
+            <div className="tile">
+              <div className="tile-label">&gt; PENDING IMPORT</div>
+              <div className="tile-value warn">{pendingCount.toLocaleString()}</div>
+              <div className="tile-sub">not imported by CloudX after 1h+</div>
             </div>
           )}
           <div className="tile">

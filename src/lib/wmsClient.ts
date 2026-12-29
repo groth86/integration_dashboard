@@ -117,16 +117,6 @@ function referenceOf(item: unknown, field: string): string | null {
   return v === null || v === undefined ? null : String(v).trim() || null;
 }
 
-export type ErrorListResult =
-  | {
-      ok: true;
-      references: Set<string>;
-      /** CloudX's validation message per reference, when the response has one. */
-      details: Map<string, string>;
-      raw: number;
-      pages: number;
-    }
-  | { ok: false; error: string };
 
 /** CloudX's statusDetails, e.g. "Validation Failed:<br>-> Invalid Carrier Service",
  *  as plain text: "Invalid Carrier Service". */
@@ -135,7 +125,7 @@ function detailsOf(item: unknown): string | null {
   const raw = dig(item, 'statusDetails') ?? dig(item, 'errorMessage') ?? dig(item, 'message');
   if (typeof raw !== 'string' || !raw.trim()) return null;
   const parts = raw
-    .split(/<br\s*\/?>/i)
+    .split(/<br\s*\/?>|\n+/i)
     .map((s) => s.replace(/<[^>]*>/g, '').replace(/^\s*->\s*/, '').trim())
     .filter((s) => s && !/^validation failed:?$/i.test(s));
   return (parts.length ? parts.join('; ') : raw.replace(/<[^>]*>/g, ' ').trim()).slice(0, 500);
@@ -160,66 +150,148 @@ export function withDateRange(url: string, since: Date, until: Date): string {
   return u.toString();
 }
 
+/** CloudX rejects a date range over 14 days ("The date range must not exceed
+ *  14 days", verified 2026-12-29 on statuses-by-date-import-status), so longer
+ *  windows are split into 13-day pieces. */
+const CHUNK_MS = 13 * 24 * 3_600_000;
+
+function* chunks(since: Date, until: Date): Generator<[Date, Date]> {
+  for (let t = since.getTime(); t < until.getTime(); t += CHUNK_MS) {
+    yield [new Date(t), new Date(Math.min(t + CHUNK_MS, until.getTime()))];
+  }
+}
+
 /**
- * Fetch every order reference currently in "Imported with Errors".
- *
- * Follows `next`-style pagination when the response exposes it, since an
- * account with a long-standing backlog could otherwise be truncated — and a
- * truncated list would wrongly clear the records it omitted.
+ * CloudX's `created` is US Eastern local time with no offset
+ * ("2026-12-25T00:03:21" for a ticket posted at 05:03 UTC). Convert it to a
+ * real instant, daylight saving included.
  */
-export async function fetchErrorList(
+export function easternToUtc(local: string): Date | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/.exec(local ?? '');
+  if (!m) return null;
+  const asIfUtc = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      hourCycle: 'h23',
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+    })
+      .formatToParts(new Date(asIfUtc))
+      .map((p) => [p.type, p.value]),
+  );
+  const shown = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute, +parts.second);
+  return new Date(asIfUtc + (asIfUtc - shown)); // add the zone's offset back
+}
+
+type ListItem = { ref: string; details: string | null; created: Date | null };
+
+/**
+ * GET a list endpoint over [since, until] in 13-day chunks, following
+ * `next`-style pagination within each chunk. Any failure fails the whole call:
+ * a partial list would wrongly clear the records it omitted.
+ */
+async function fetchItems(
   cfg: AccountWmsConfig,
-  opts: { timeoutMs?: number; since?: Date } = {},
-): Promise<ErrorListResult> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 30_000);
-  try {
-    const field = requireField(cfg.referenceField, 'order reference field');
-    // A day past now so a time-zone difference on CloudX's side cannot drop today's tickets.
-    const since = opts.since ?? new Date(Date.now() - 30 * 24 * 3_600_000);
-    let url: string | null = withDateRange(
-      requireField(cfg.errorListUrl, 'error list URL'),
-      since,
-      new Date(Date.now() + 24 * 3_600_000),
-    );
-
-    const references = new Set<string>();
-    const details = new Map<string, string>();
-    let raw = 0;
-    let pages = 0;
-
-    while (url && pages < MAX_PAGES) {
-      const res: Response = await authedGet(cfg, url, controller.signal);
+  baseUrl: string,
+  field: string,
+  listPath: string | null,
+  since: Date,
+  until: Date,
+  signal: AbortSignal,
+): Promise<{ ok: true; items: ListItem[]; pages: number } | { ok: false; error: string }> {
+  const items: ListItem[] = [];
+  let pages = 0;
+  for (const [from, to] of chunks(since, until)) {
+    let url: string | null = withDateRange(baseUrl, from, to);
+    let chunkPages = 0;
+    while (url && chunkPages < MAX_PAGES) {
+      const res: Response = await authedGet(cfg, url, signal);
       if (!res.ok) {
-        return { ok: false, error: `Error list request failed (${res.status} ${res.statusText})` };
+        const text = await res.text().catch(() => '');
+        return { ok: false, error: `CloudX request failed (${res.status} ${res.statusText})${text ? ': ' + text.slice(0, 200) : ''}` };
       }
       const payload: unknown = await res.json();
-      const items = extractArray(payload, cfg.listPath);
-      if (!items) {
+      const list = extractArray(payload, listPath);
+      if (!list) {
         return {
           ok: false,
-          error: cfg.listPath
-            ? `No array found at "${cfg.listPath}" in the response`
+          error: listPath
+            ? `No array found at "${listPath}" in the response`
             : 'Response body is not an array — set the list path',
         };
       }
+      chunkPages++;
       pages++;
-      raw += items.length;
-      for (const item of items) {
+      for (const item of list) {
         const ref = referenceOf(item, field);
-        if (ref) {
-          references.add(ref);
-          const d = detailsOf(item);
-          if (d) details.set(ref, d);
-        }
+        if (!ref) continue;
+        const created = dig(item, 'created');
+        items.push({ ref, details: detailsOf(item), created: typeof created === 'string' ? easternToUtc(created) : null });
       }
-
       // Common pagination shapes; absent means a single page.
       const next = dig(payload, 'next') ?? dig(payload, 'nextPageUrl') ?? dig(payload, 'links.next');
       url = typeof next === 'string' && next ? next : null;
     }
+  }
+  return { ok: true, items, pages };
+}
 
-    return { ok: true, references, details, raw, pages };
+export type ErrorListResult =
+  | {
+      ok: true;
+      /** Imported with Errors, by reference, with CloudX's message where given. */
+      errors: Map<string, string | null>;
+      /** Pending Import for at least `pendingAfterMinutes`, by reference, with its created time (UTC). */
+      pending: Map<string, { details: string | null; created: Date | null }>;
+      raw: number;
+      pages: number;
+    }
+  | { ok: false; error: string };
+
+/**
+ * Fetch every reference currently in "Imported with Errors", plus every
+ * reference that has sat in "Pending Import" for at least
+ * `pendingAfterMinutes` (CloudX accepted the API call but never finished
+ * importing it, e.g. a Signifyd hold that was released but never picked up).
+ *
+ * The pending list comes from statuses-by-date-import-status on the same host
+ * as the configured error-list URL.
+ */
+export async function fetchErrorList(
+  cfg: AccountWmsConfig,
+  opts: { timeoutMs?: number; since?: Date; pendingAfterMinutes?: number } = {},
+): Promise<ErrorListResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 60_000);
+  try {
+    const field = requireField(cfg.referenceField, 'order reference field');
+    const errorListUrl = requireField(cfg.errorListUrl, 'error list URL');
+    const since = opts.since ?? new Date(Date.now() - 30 * 24 * 3_600_000);
+    // A day past now so CloudX reading the range as Eastern time cannot drop today's tickets.
+    const until = new Date(Date.now() + 24 * 3_600_000);
+
+    const errs = await fetchItems(cfg, errorListUrl, field, cfg.listPath, since, until, controller.signal);
+    if (!errs.ok) return { ok: false, error: `Imported-with-errors list: ${errs.error}` };
+
+    const pendingUrl = new URL('/api/pick-tickets/statuses-by-date-import-status', errorListUrl);
+    pendingUrl.searchParams.set('OrderStatus', 'PendingImport');
+    const pend = await fetchItems(cfg, pendingUrl.toString(), field, null, since, until, controller.signal);
+    if (!pend.ok) return { ok: false, error: `Pending-import list: ${pend.error}` };
+
+    const errors = new Map<string, string | null>();
+    for (const i of errs.items) errors.set(i.ref, i.details);
+
+    const cutoff = Date.now() - (opts.pendingAfterMinutes ?? 60) * 60_000;
+    const pending = new Map<string, { details: string | null; created: Date | null }>();
+    for (const i of pend.items) {
+      if (errors.has(i.ref)) continue; // an error outranks pending
+      // No created time: treat as old enough rather than hide it.
+      if (i.created && i.created.getTime() > cutoff) continue;
+      pending.set(i.ref, { details: i.details, created: i.created });
+    }
+
+    return { ok: true, errors, pending, raw: errs.items.length + pend.items.length, pages: errs.pages + pend.pages };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     return { ok: false, error: msg === 'The operation was aborted.' ? 'Request timed out' : msg };
@@ -282,7 +354,7 @@ export async function probeErrorList(
   try {
     const url = withDateRange(
       requireField(cfg.errorListUrl, 'error list URL'),
-      new Date(Date.now() - 30 * 24 * 3_600_000),
+      new Date(Date.now() - 12 * 24 * 3_600_000),
       new Date(Date.now() + 24 * 3_600_000),
     );
     const res = await authedGet(cfg, url, controller.signal);

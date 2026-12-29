@@ -3,7 +3,7 @@ import { db } from '@/db';
 import { integrationRecords } from '@/db/schema';
 import { getSession } from '@/lib/auth';
 import { getVisibleAccounts } from '@/lib/recordFilters';
-import { IMPORTED_WITH_ERRORS } from '@/lib/wmsSweep';
+import { IMPORTED_WITH_ERRORS, PENDING_IMPORT } from '@/lib/wmsSweep';
 import OverviewGrid from './OverviewGrid';
 
 export const dynamic = 'force-dynamic';
@@ -70,7 +70,8 @@ export default async function OverviewPage() {
     const cell = agg[r.integrationType][dayKey];
     cell.total += 1;
     if (r.status === 'Success') cell.success += 1;
-    else if (r.status === IMPORTED_WITH_ERRORS) cell.withErrors += 1;
+    // Pending Import is counted with the errors: both are stuck in the WMS.
+    else if (r.status === IMPORTED_WITH_ERRORS || r.status === PENDING_IMPORT) cell.withErrors += 1;
   }
 
   const integrationTypes = Object.keys(agg).sort();

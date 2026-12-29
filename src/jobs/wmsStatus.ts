@@ -39,7 +39,7 @@ async function main() {
       continue;
     }
     console.log(
-      `[wms] ${r.accountName}: listed=${r.listed} flagged=${r.flagged} ` +
+      `[wms] ${r.accountName}: listed=${r.listed} flagged=${r.flagged} pending=${r.pending} ` +
         `cleared=${r.cleared} unmatched=${r.unmatched}`,
     );
   }

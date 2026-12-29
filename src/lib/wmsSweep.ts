@@ -5,7 +5,7 @@ import { and, eq, gte, inArray, isNotNull, or, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import { accounts, accountWmsConfig, integrationRecords } from '@/db/schema';
 import { fetchErrorList } from '@/lib/wmsClient';
-import { getCheckIntervalMinutes } from '@/lib/settings';
+import { getCheckIntervalMinutes, getPendingAfterMinutes } from '@/lib/settings';
 
 /**
  * Reconciles dashboard records against CloudX's "imported with errors" list.
@@ -21,17 +21,30 @@ import { getCheckIntervalMinutes } from '@/lib/settings';
  */
 
 export const IMPORTED_WITH_ERRORS = 'Imported with Errors';
+/** CloudX accepted the API call but has not finished importing the ticket for
+ *  longer than the pending threshold (setting wms.pendingAfterMinutes). */
+export const PENDING_IMPORT = 'Pending Import';
 export const SUCCESS = 'Success';
+
+/** States this sweep sets, and so may also clear. */
+const FLAGGED = [IMPORTED_WITH_ERRORS, PENDING_IMPORT];
 
 /** Records that failed at the API never reached the WMS, so they are not
  *  candidates — there is nothing for CloudX to report on. */
-const CHECKABLE = [SUCCESS, IMPORTED_WITH_ERRORS];
+const CHECKABLE = [SUCCESS, ...FLAGGED];
+
+function hoursSince(d: Date | null): string {
+  if (!d) return '';
+  const h = (Date.now() - d.getTime()) / 3_600_000;
+  return h >= 48 ? ` for ${Math.floor(h / 24)} days` : ` for ${Math.max(1, Math.floor(h))}h`;
+}
 
 export type SweepResult = {
   accountId: number;
   accountName: string;
-  listed: number;     // references returned by CloudX
-  flagged: number;    // Success -> Imported with Errors
+  listed: number;     // references returned by CloudX (errors + overdue pending)
+  flagged: number;    // newly Imported with Errors
+  pending: number;    // newly Pending Import
   cleared: number;    // Imported with Errors -> Success
   unmatched: number;  // in the list but not found in the dashboard
   skipped?: boolean;  // not due yet
@@ -48,6 +61,7 @@ function empty(account: { id: number; name: string }, message?: string): SweepRe
     accountName: account.name,
     listed: 0,
     flagged: 0,
+    pending: 0,
     cleared: 0,
     unmatched: 0,
     message,
@@ -87,7 +101,7 @@ export async function sweepAccount(
   }
 
   const since = new Date(Date.now() - (opts.flagLookbackHours ?? 24 * 30) * 3_600_000);
-  const list = await fetchErrorList(cfg, { since });
+  const list = await fetchErrorList(cfg, { since, pendingAfterMinutes: await getPendingAfterMinutes() });
   if (!list.ok) {
     await db
       .update(accountWmsConfig)
@@ -97,10 +111,25 @@ export async function sweepAccount(
   }
 
   const result = empty(account);
-  result.listed = list.references.size;
-  const refs = [...list.references];
 
-  // --- flag: records CloudX says are in error -------------------------------
+  // What each CloudX reference should look like in the dashboard.
+  const target = new Map<string, { status: string; description: string }>();
+  for (const [ref, d] of list.errors) {
+    target.set(ref, {
+      status: IMPORTED_WITH_ERRORS,
+      description: d ? `CloudX: Imported with Errors: ${d}` : 'CloudX: Imported with Errors',
+    });
+  }
+  for (const [ref, p] of list.pending) {
+    target.set(ref, {
+      status: PENDING_IMPORT,
+      description: `CloudX: Pending Import${hoursSince(p.created)}` + (p.details ? `: ${p.details}` : ''),
+    });
+  }
+  result.listed = target.size;
+  const refs = [...target.keys()];
+
+  // --- flag ---------------------------------------------------------------------
   // Matched by reference rather than by age. A lookback still bounds the query
   // so it stays cheap, but it is generous by default.
   let matchedIds: number[] = [];
@@ -135,17 +164,7 @@ export async function sweepAccount(
     matchedIds = matches.map((m) => m.id);
 
     const refOf = (m: (typeof matches)[number]) =>
-      [m.orderReference, m.recordId, m.tail].find((v) => v && list.references.has(v)) ?? null;
-    const describe = (m: (typeof matches)[number]) => {
-      const ref = refOf(m);
-      const d = ref ? list.details.get(ref) : undefined;
-      return d ? `CloudX: Imported with Errors: ${d}` : 'CloudX: Imported with Errors';
-    };
-
-    // New flags, plus already-flagged records whose CloudX message changed.
-    const toWrite = matches.filter(
-      (m) => m.status !== IMPORTED_WITH_ERRORS || m.responseDescription !== describe(m),
-    );
+      [m.orderReference, m.recordId, m.tail].find((v) => v && target.has(v)) ?? null;
 
     // References CloudX reported that we hold no record for. Usually an order
     // that never reached the dashboard, or an older one outside the window —
@@ -153,17 +172,22 @@ export async function sweepAccount(
     const matchedRefs = new Set(matches.map(refOf).filter(Boolean));
     result.unmatched = refs.filter((r) => !matchedRefs.has(r)).length;
 
-    if (!opts.dryRun) {
-      for (const m of toWrite) {
+    for (const m of matches) {
+      const t = target.get(refOf(m)!)!;
+      // Rewrite when the state changes, or when the message does (the pending
+      // age moves on, CloudX changes its validation text).
+      if (m.status === t.status && m.responseDescription === t.description) continue;
+      if (m.status !== t.status) {
+        if (t.status === IMPORTED_WITH_ERRORS) result.flagged++;
+        else result.pending++;
+      }
+      if (!opts.dryRun) {
         await db
           .update(integrationRecords)
-          .set({ status: IMPORTED_WITH_ERRORS, responseDescription: describe(m) })
+          .set({ status: t.status, responseDescription: t.description })
           .where(eq(integrationRecords.id, m.id));
       }
     }
-    result.flagged = matches.filter((m) => m.status !== IMPORTED_WITH_ERRORS).length;
-  } else {
-    result.unmatched = 0;
   }
 
   // --- clear: anything still flagged that CloudX no longer reports -----------
@@ -172,7 +196,7 @@ export async function sweepAccount(
   const clearConditions = [
     eq(integrationRecords.accountId, account.id),
     inArray(integrationRecords.integrationType, types),
-    eq(integrationRecords.status, IMPORTED_WITH_ERRORS),
+    inArray(integrationRecords.status, FLAGGED),
     isNotNull(integrationRecords.orderReference),
   ];
   if (matchedIds.length) {

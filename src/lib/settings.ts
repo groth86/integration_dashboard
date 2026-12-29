@@ -14,10 +14,13 @@ import { appSettings } from '@/db/schema';
 
 export const SETTING_KEYS = {
   wmsCheckIntervalMinutes: 'wms.checkIntervalMinutes',
+  wmsPendingAfterMinutes: 'wms.pendingAfterMinutes',
 } as const;
 
 export const DEFAULTS: Record<string, string> = {
   [SETTING_KEYS.wmsCheckIntervalMinutes]: '15',
+  // A ticket still in CloudX "Pending Import" after this long is flagged.
+  [SETTING_KEYS.wmsPendingAfterMinutes]: '60',
 };
 
 /** Bounds, so a typo cannot hammer CloudX or effectively disable checking. */
@@ -47,5 +50,12 @@ export async function setSetting(key: string, value: string): Promise<void> {
 export async function getCheckIntervalMinutes(): Promise<number> {
   const raw = Number(await getSetting(SETTING_KEYS.wmsCheckIntervalMinutes));
   if (!Number.isFinite(raw)) return Number(DEFAULTS[SETTING_KEYS.wmsCheckIntervalMinutes]);
+  return Math.min(INTERVAL_MAX, Math.max(INTERVAL_MIN, Math.round(raw)));
+}
+
+/** How long a ticket may sit in CloudX "Pending Import" before it is flagged. */
+export async function getPendingAfterMinutes(): Promise<number> {
+  const raw = Number(await getSetting(SETTING_KEYS.wmsPendingAfterMinutes));
+  if (!Number.isFinite(raw)) return Number(DEFAULTS[SETTING_KEYS.wmsPendingAfterMinutes]);
   return Math.min(INTERVAL_MAX, Math.max(INTERVAL_MIN, Math.round(raw)));
 }
