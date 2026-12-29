@@ -118,8 +118,47 @@ function referenceOf(item: unknown, field: string): string | null {
 }
 
 export type ErrorListResult =
-  | { ok: true; references: Set<string>; raw: number; pages: number }
+  | {
+      ok: true;
+      references: Set<string>;
+      /** CloudX's validation message per reference, when the response has one. */
+      details: Map<string, string>;
+      raw: number;
+      pages: number;
+    }
   | { ok: false; error: string };
+
+/** CloudX's statusDetails, e.g. "Validation Failed:<br>-> Invalid Carrier Service",
+ *  as plain text: "Invalid Carrier Service". */
+function detailsOf(item: unknown): string | null {
+  if (!item || typeof item !== 'object') return null;
+  const raw = dig(item, 'statusDetails') ?? dig(item, 'errorMessage') ?? dig(item, 'message');
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const parts = raw
+    .split(/<br\s*\/?>/i)
+    .map((s) => s.replace(/<[^>]*>/g, '').replace(/^\s*->\s*/, '').trim())
+    .filter((s) => s && !/^validation failed:?$/i.test(s));
+  return (parts.length ? parts.join('; ') : raw.replace(/<[^>]*>/g, ' ').trim()).slice(0, 500);
+}
+
+/** yyyy-MM-ddTHH:mm:ss in UTC, the shape CloudX accepted in testing. */
+function cloudxDate(d: Date): string {
+  return d.toISOString().slice(0, 19);
+}
+
+/**
+ * CloudX's imported-with-errors endpoint returns an EMPTY list unless it is
+ * given startDate and endDate (verified 2026-12-29: no dates -> [], a 15-day
+ * range -> both errored tickets). Add them unless the configured URL already
+ * sets its own.
+ */
+export function withDateRange(url: string, since: Date, until: Date): string {
+  const u = new URL(url);
+  const has = (k: string) => [...u.searchParams.keys()].some((x) => x.toLowerCase() === k.toLowerCase());
+  if (!has('startDate')) u.searchParams.set('startDate', cloudxDate(since));
+  if (!has('endDate')) u.searchParams.set('endDate', cloudxDate(until));
+  return u.toString();
+}
 
 /**
  * Fetch every order reference currently in "Imported with Errors".
@@ -130,15 +169,22 @@ export type ErrorListResult =
  */
 export async function fetchErrorList(
   cfg: AccountWmsConfig,
-  opts: { timeoutMs?: number } = {},
+  opts: { timeoutMs?: number; since?: Date } = {},
 ): Promise<ErrorListResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 30_000);
   try {
     const field = requireField(cfg.referenceField, 'order reference field');
-    let url: string | null = requireField(cfg.errorListUrl, 'error list URL');
+    // A day past now so a time-zone difference on CloudX's side cannot drop today's tickets.
+    const since = opts.since ?? new Date(Date.now() - 30 * 24 * 3_600_000);
+    let url: string | null = withDateRange(
+      requireField(cfg.errorListUrl, 'error list URL'),
+      since,
+      new Date(Date.now() + 24 * 3_600_000),
+    );
 
     const references = new Set<string>();
+    const details = new Map<string, string>();
     let raw = 0;
     let pages = 0;
 
@@ -161,7 +207,11 @@ export async function fetchErrorList(
       raw += items.length;
       for (const item of items) {
         const ref = referenceOf(item, field);
-        if (ref) references.add(ref);
+        if (ref) {
+          references.add(ref);
+          const d = detailsOf(item);
+          if (d) details.set(ref, d);
+        }
       }
 
       // Common pagination shapes; absent means a single page.
@@ -169,7 +219,7 @@ export async function fetchErrorList(
       url = typeof next === 'string' && next ? next : null;
     }
 
-    return { ok: true, references, raw, pages };
+    return { ok: true, references, details, raw, pages };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     return { ok: false, error: msg === 'The operation was aborted.' ? 'Request timed out' : msg };
@@ -230,7 +280,11 @@ export async function probeErrorList(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 30_000);
   try {
-    const url = requireField(cfg.errorListUrl, 'error list URL');
+    const url = withDateRange(
+      requireField(cfg.errorListUrl, 'error list URL'),
+      new Date(Date.now() - 30 * 24 * 3_600_000),
+      new Date(Date.now() + 24 * 3_600_000),
+    );
     const res = await authedGet(cfg, url, controller.signal);
     const text = await res.text();
     if (!res.ok) {

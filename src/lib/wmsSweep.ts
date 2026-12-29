@@ -1,7 +1,7 @@
 // No 'server-only' guard here: this module is shared with the CLI jobs
 // (npm run wms:check), where that import throws because it is resolved
 // outside the Next bundler.
-import { and, eq, gte, inArray, isNotNull, sql } from 'drizzle-orm';
+import { and, eq, gte, inArray, isNotNull, or, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import { accounts, accountWmsConfig, integrationRecords } from '@/db/schema';
 import { fetchErrorList } from '@/lib/wmsClient';
@@ -86,7 +86,8 @@ export async function sweepAccount(
     }
   }
 
-  const list = await fetchErrorList(cfg);
+  const since = new Date(Date.now() - (opts.flagLookbackHours ?? 24 * 30) * 3_600_000);
+  const list = await fetchErrorList(cfg, { since });
   if (!list.ok) {
     await db
       .update(accountWmsConfig)
@@ -102,37 +103,65 @@ export async function sweepAccount(
   // --- flag: records CloudX says are in error -------------------------------
   // Matched by reference rather than by age. A lookback still bounds the query
   // so it stays cheap, but it is generous by default.
-  const since = new Date(Date.now() - (opts.flagLookbackHours ?? 24 * 30) * 3_600_000);
-
   let matchedIds: number[] = [];
   if (refs.length) {
+    // CloudX may identify a ticket by order number or by pick ticket number.
+    // Flowgear record ids are "{order}-{pick ticket number}" (Outnet:
+    // "#3495992-22433508491490"), so also match the id's last "-" segment.
+    const tail = sql<string>`substring(${integrationRecords.recordId} from '[^-]+$')`;
     const matches = await db
-      .select({ id: integrationRecords.id, status: integrationRecords.status })
+      .select({
+        id: integrationRecords.id,
+        status: integrationRecords.status,
+        orderReference: integrationRecords.orderReference,
+        recordId: integrationRecords.recordId,
+        responseDescription: integrationRecords.responseDescription,
+        tail,
+      })
       .from(integrationRecords)
       .where(
         and(
           eq(integrationRecords.accountId, account.id),
           inArray(integrationRecords.integrationType, types),
           inArray(integrationRecords.status, CHECKABLE),
-          inArray(integrationRecords.orderReference, refs),
+          or(
+            inArray(integrationRecords.orderReference, refs),
+            inArray(integrationRecords.recordId, refs),
+            inArray(tail, refs),
+          ),
           gte(integrationRecords.timestamp, since),
         ),
       );
     matchedIds = matches.map((m) => m.id);
-    const toFlag = matches.filter((m) => m.status !== IMPORTED_WITH_ERRORS).map((m) => m.id);
+
+    const refOf = (m: (typeof matches)[number]) =>
+      [m.orderReference, m.recordId, m.tail].find((v) => v && list.references.has(v)) ?? null;
+    const describe = (m: (typeof matches)[number]) => {
+      const ref = refOf(m);
+      const d = ref ? list.details.get(ref) : undefined;
+      return d ? `CloudX: Imported with Errors: ${d}` : 'CloudX: Imported with Errors';
+    };
+
+    // New flags, plus already-flagged records whose CloudX message changed.
+    const toWrite = matches.filter(
+      (m) => m.status !== IMPORTED_WITH_ERRORS || m.responseDescription !== describe(m),
+    );
 
     // References CloudX reported that we hold no record for. Usually an order
     // that never reached the dashboard, or an older one outside the window —
     // surfaced rather than silently dropped.
-    result.unmatched = Math.max(0, refs.length - matches.length);
+    const matchedRefs = new Set(matches.map(refOf).filter(Boolean));
+    result.unmatched = refs.filter((r) => !matchedRefs.has(r)).length;
 
-    if (toFlag.length && !opts.dryRun) {
-      await db
-        .update(integrationRecords)
-        .set({ status: IMPORTED_WITH_ERRORS, responseDescription: 'CloudX: Imported with Errors' })
-        .where(inArray(integrationRecords.id, toFlag));
+    if (!opts.dryRun) {
+      for (const m of toWrite) {
+        await db
+          .update(integrationRecords)
+          .set({ status: IMPORTED_WITH_ERRORS, responseDescription: describe(m) })
+          .where(eq(integrationRecords.id, m.id));
+      }
     }
-    result.flagged = toFlag.length;
+    result.flagged = matches.filter((m) => m.status !== IMPORTED_WITH_ERRORS).length;
   } else {
     result.unmatched = 0;
   }
